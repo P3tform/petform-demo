@@ -2,9 +2,9 @@ import {organizeStudio} from './studio-workspace.mjs';
 import {organizeContextualWorkspace,createAnimationTabTransition,animateUI,openMotionDialog,closeMotionDialog,animateTabSelection,compactActionLabel,createFrameWheelHandler} from './contextual-workspace.mjs';
 import {mountCanvasAlignment} from './animation-review.mjs';
 import {bindPetGestures} from './pet-gestures.mjs';
-import {POSE_COUNTS,poseGrid,gridCells,opaqueBounds,stableAnimationTransform,requirePoseCellSeparation} from './sprite-sheet.mjs';
+import {POSE_COUNTS,poseGrid,gridCells,opaqueBounds,fitAnimationTransform,requirePoseCellSeparation} from './sprite-sheet.mjs';
 import {openPoseRevision,replaceSelectedPose} from './pose-revision.mjs';
-import {openProviderSettings} from './provider-ui.mjs';
+import {openProviderSettings,provider,generate,cancelGeneration} from './provider-ui.mjs';
 import {removeBackground,prepareGeneratedPixels} from './background.mjs';
 import {demoPNG,demoFrames} from './pixel-art.mjs';
 import {uiMessage,TRIGGERS,defaultTrigger,chooseTriggeredAction,ACTIONS,LABELS,emptyActions,replaceReference,validateProject,exportableAction,actionIds,actionLabel,newAction,framesFromPoses,lockedFrame,editFrames,nextFrame,frameDuration,framePhase,MAX_FRAMES,MAX_ACTIONS,truncateText} from './core.mjs';
@@ -12,6 +12,7 @@ import {PET_SIZE,fitPetBounds,assessPetStyle,importPreviewSize} from './style-ba
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 const KEY='petform.public-mochi-demo.v1';
 let page='character', action='idle', frame=0, playing=false, compare=false, raf=0, lastTick=0, speed=1, dirty=false, toastTimer, taskBusy=false;
+let lastSheet=null;
 let previewRelease=false,playbackSession=null;
 let onionVisible=false,alignmentCleanup=null,tabTransition=null;
 const generationWarnings=new WeakMap();
@@ -432,21 +433,93 @@ function showGenerationWait(kind,recover){
  const tick=()=>{const seconds=Math.floor((Date.now()-started)/1000),elapsed=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0');$('#generation-elapsed').textContent=elapsed+' 已用时';status.textContent='✦ '+(recover?'正在恢复':'正在生成')+' · '+elapsed;if(seconds>=180&&!recover)$('#generation-detail').textContent='仍在等待图像服务返回结果，请勿重复生成。'};
  tick();status.hidden=false;status.setAttribute('aria-label','查看生成进度');openMotionDialog(dialog);const timer=setInterval(tick,1000);
  status.onclick=()=>{if(!dialog.open)openMotionDialog(dialog)};$('#hide-generation').onclick=()=>closeMotionDialog(dialog);
- return ()=>{clearInterval(timer);closeMotionDialog(dialog);status.hidden=true;status.onclick=null};
+ return ()=>{clearInterval(timer);status.hidden=true;status.onclick=null;return closeMotionDialog(dialog)};
 }
-async function requestAI(){throw new Error('试玩版不连接 AI。你可以检查编辑界面；生成与修复需要完整版本。')}
+async function requestAI(kind,image,actionId,recover=false,extra={}){
+ if(!provider())throw new Error('请先在顶部连接 AI。');
+ const finish=showGenerationWait(kind,recover);
+ const cancel=$('#cancel-generation');
+ cancel.hidden=false;cancel.onclick=cancelGeneration;
+ try{
+  const uri=await generate({kind,image,...extra});
+  return {image:await loadImage(uri),localCutout:true};
+ }finally{cancel.hidden=true;cancel.onclick=null;await finish()}
+}
+function consent(description){
+ return confirmDemo(provider()+' · '+description+' 本次请求将发送至 OpenAI，消耗 ChatGPT 额度或产生 API 费用。','确认生成','生成一次');
+}
 async function generateStartingCharacter(){
+ if(taskBusy)return;
+ if(!provider())return demoCharacter();
+ const owner=project,prompt=owner.characterPrompt?.trim();
+ if(!prompt){$('#character-prompt').focus();toast('请先描述你的角色。');return}
+ if(!await consent('根据描述绘制一个新角色。'))return;
+ taskBusy=true;
+ try{
+  const {image}=await requestAI('character',undefined,undefined,false,{prompt});
+  if(owner!==project||page!=='character'||owner.characterPrompt.trim()!==prompt)throw new Error('项目或描述已更改，未替换原图。');
+  stageCharacterImage(image,prompt.slice(0,500));
+ }catch(e){toast(e.message);if($('#character-ai-status'))$('#character-ai-status').textContent=uiMessage(e.message)}
+ finally{taskBusy=false}
+}
+async function sliceSheet(sheet,reference,count){
+ const original=canvas(),ctx=original.getContext('2d');
+ ctx.drawImage(await loadImage(reference.image),0,0,320,320);
+ const anchor=opaqueBounds(ctx.getImageData(0,0,320,320).data,320,320);
+ const poses=gridCells(sheet.width,sheet.height,count).map((cell,index)=>{
+  const {x,y,width,height}=cell,c=canvas(width,height),g=c.getContext('2d');
+  g.drawImage(sheet,x,y,width,height,0,0,width,height);
+  const pixels=prepareGeneratedPixels(g.getImageData(0,0,width,height).data,width,height,true);
+  const bounds=opaqueBounds(pixels,width,height);
+  requirePoseCellSeparation(bounds,cell,sheet.width,sheet.height,index);
+  g.putImageData(new ImageData(pixels,width,height),0,0);
+  return {c,bounds};
+ });
+ const {scale,x,y}=fitAnimationTransform(anchor,poses.map(p=>p.bounds));
+ return poses.map(({c})=>{
+  const out=canvas(),g=out.getContext('2d');
+  g.imageSmoothingEnabled=false;g.drawImage(c,x,y,c.width*scale,c.height*scale);
+  return out.toDataURL('image/png');
+ });
+}
+function matchingSheet(){
+ return lastSheet&&lastSheet.reference===project.reference&&lastSheet.id===action?lastSheet:null;
+}
+async function generateAIFrames(recover=false){
+ if(taskBusy)return;
+ if(!recover&&!provider())return demoFramesFlow();
+ const owner=project,reference=owner.reference,id=action,previous=owner.actions[id];
+ if(!reference.approved){toast('请先确认原图。');return}
+ const saved=matchingSheet();
+ if(recover&&!saved){toast('当前标签页没有匹配的图集。');return}
+ const count=recover?saved.count:previous.poseCount??6;
+ if(recover?!await confirmDemo('从当前标签页恢复上次的 '+count+' 个姿势？会替换当前时间轴，可撤销，不会调用 AI。'):
+    !await consent('发送原图和动作描述，绘制 '+count+' 个姿势。成功后将替换当前时间轴，可撤销。'))return;
+ const direction=previous.direction||'';
+ stop();taskBusy=true;
+ let message;
+ try{
+  const image=recover?saved.image:(await requestAI('frames',reference.image,id,false,{actionName:actionLabel(owner,id),direction,poseCount:count})).image;
+  const poses=await sliceSheet(image,reference,count);
+  if(owner!==project||page!=='animation'||action!==id||reference!==project.reference||previous!==project.actions[id])throw new Error('当前动作已更改，未覆盖编辑。');
+  installPoses(id,reference,poses,'ai-generated');
+  lastSheet={reference,id,image,count};
+  frame=0;markDirty();
+  message=(recover?'已恢复图集。':'已生成姿势。')+'请播放检查位置和角色细节，再确认动画。';
+ }catch(e){message='未替换动画。'+uiMessage(e.message)}
+ finally{
+  taskBusy=false;
+  if(page==='animation')render();
+  if($('#ai-status'))$('#ai-status').textContent=message;
+  toast(message);
+ }
+}
+async function demoCharacter(){
  if(taskBusy)return;taskBusy=true;const owner=project;const finish=showGenerationWait('character',false);
  $('#generation-detail').textContent='流程模拟：正在准备内置 Mochi 样例，不会调用 AI，也不会根据描述生成新图片。';
  try{await new Promise(r=>setTimeout(r,2200));if(owner!==project)return;stageCharacterImage(await loadImage(demo()),'内置 Mochi 演示样例');$('#import-detection').textContent='演示样例已准备好。检查画布后选择「使用此角色」。这不是 AI 生成结果。'}finally{finish();taskBusy=false}
 }
-async function currentMiddleSheet(frames,count=6){
- const {columns,rows}=poseGrid(count);
- const sheet=canvas(columns*320,rows*320),x=sheet.getContext('2d');x.imageSmoothingEnabled=false;
- for(let i=0;i<count;i++){const im=await loadImage(frames[Math.round(i*(frames.length-1)/(count-1))]);x.drawImage(im,(i%columns)*320,Math.floor(i/columns)*320,320,320)}
- return sheet.toDataURL('image/png');
-}
-async function generateAIFrames(){
+async function demoFramesFlow(){
  if(taskBusy)return;const reference=project.reference,id=action,owner=project;
  if(!reference.approved){toast('请先确认原图。');return}
  if(reference.image!==demo()){toast('Mochi 样例只适用于默认角色。上传的角色请使用「本地动作」，或重置为 Mochi。');return}
@@ -484,7 +557,10 @@ async function reviseSelectedPose(){
  stop();const isCurrent=()=>owner===project&&reference===project.reference&&project.actions[id]===previous&&previous.frames[index]===image;
  const image=previous.frames[index];
  try{await openPoseRevision({image,isCurrent,request:async extra=>{
-  if(taskBusy)throw new Error('请等待当前操作完成。');taskBusy=true;
+  if(taskBusy)throw new Error('请等待当前操作完成。');
+  if(!provider())throw new Error('请先关闭修复面板并在顶部连接 AI。');
+  if(!await consent('发送原图、当前帧、选区和修复描述。'))throw new Error('已取消。');
+  taskBusy=true;
   try{const generated=await requestAI('pose',reference.image,id,false,{...extra,styleNotes:reference.styleNotes||''});
    const c=canvas(),x=c.getContext('2d');x.imageSmoothingEnabled=false;x.drawImage(generated.image,0,0,320,320);
    if(generated.localCutout){const p=x.getImageData(0,0,320,320);x.putImageData(new ImageData(prepareGeneratedPixels(p.data,320,320,true),320,320),0,0)}
@@ -495,24 +571,28 @@ async function reviseSelectedPose(){
 
 function enhanceDemo(){
  const label=(id,text)=>{const node=document.getElementById(id);if(node)node.textContent=text};
- label('generate-character','体验生成流程 · Demo');label('generate-ai','体验生成流程 · Demo');
- label('character-ai-status','使用内置 Mochi 演示等待、检查与确认流程，不调用 AI。');
- label('ai-status','内置样例演示。修改描述不会改变 Mochi；本地编辑与试玩可正常使用。');
- for(const id of ['check-ai','recover-ai']){const n=document.getElementById(id);if(n)n.hidden=true}
- const count=$('#pose-count');if(count){count.disabled=true;count.title='演示使用 6 个内置姿势'}
- document.querySelectorAll('.action-source').forEach(n=>n.textContent='演示使用内置 Mochi 动作，不连接图像服务。');
+ const active=provider(),count=$('#pose-count');
+ label('generate-character',active?'生成角色 · '+active:'体验 Mochi 样例 · Demo');
+ label('generate-ai',active?'生成 '+(count?.value||6)+' 个姿势 · '+active:'体验 Mochi 样例 · Demo');
+ label('character-ai-status',active?'发送角色描述后绘制。检查结果与去背效果，满意后再使用。':'样例不会根据描述绘制。点击顶部「连接 AI」生成自己的角色。');
+ label('ai-status',active?'描述动作并生成，播放检查后确认动画。':'默认角色可体验 Mochi 样例。上传的角色可用「本地动作」，也可连接 AI。');
+ label('check-ai',active?'管理连接':'连接 AI');
+ if($('#recover-ai'))$('#recover-ai').hidden=!matchingSheet();
+ if(count){count.disabled=!active;count.title=active?'生成姿势数量':'样例固定使用 6 个姿势'}
+ document.querySelectorAll('.action-source').forEach(n=>n.textContent=active?'AI 生成使用所选账户额度。':'样例和本地动作无需账户。');
  document.querySelectorAll('[data-demo-page]').forEach(b=>b.setAttribute('aria-current',b.dataset.demoPage===page?'step':'false'));
- const messages={character:'01 · 看看 Mochi，或体验样例生成流程，然后进入动画。',animation:'02 · 切换动作、滚轮选帧、调整速度，修改后确认动画。',playground:'03 · 点击、长按或拖动 Mochi，也可以切换动作试玩。'};
+ const messages={character:'01 · 试玩 Mochi、上传图片，或连接 AI 生成自己的角色。',animation:'02 · 切换动作、滚轮选帧、调整速度，修改后确认动画。',playground:'03 · 点击、长按或拖动 Mochi，也可以切换动作试玩。'};
  const guide=$('#demo-step');if(guide)guide.textContent=messages[page];
 }
 async function resetMochi(){
- if(taskBusy){toast('请等待当前演示完成。');return}
+ if(taskBusy){toast('请等待当前操作完成。');return}
  if(!await confirmDemo('重置此标签页为默认 Mochi？当前编辑会被替换；已保存的浏览器备份不变。'))return;
  stop();actionUndo.clear();deletedActions.length=0;
  project={format:'petform-project',schemaVersion:2,name:'Mochi',characterPrompt:'',reference:{image:demo(),approved:true,version:1,styleNotes:''},actions:Object.fromEntries(ACTIONS.map(id=>[id,{...newAction(id),frames:[demo(),...demoFrames(id).slice(1,7),demo()],approved:true,referenceVersion:1,source:'motion-study',loopEnd:7,holds:Array(8).fill(1)}])),history:[],updatedAt:null};
  action='idle';frame=0;speed=1;quiet=false;markDirty();go('character');toast('Mochi 已重置。点击保存可覆盖此浏览器的试玩备份。');
 }
 $('#demo-reset').onclick=resetMochi;
+document.addEventListener('petform-provider',enhanceDemo);
 $('#demo-help').onclick=()=>openMotionDialog($('#demo-guide'));
 $('#demo-guide-close').onclick=()=>closeMotionDialog($('#demo-guide'));
 $$('[data-demo-page]').forEach(b=>b.onclick=()=>go(b.dataset.demoPage));
@@ -520,4 +600,4 @@ const originalExport=$('#export-project').onclick;
 $('#export-project').onclick=()=>{originalExport();$('#download-desktop').disabled=true;$('#download-desktop').textContent='Windows 应用 · 完整版功能';$('#desktop-export-status').textContent='试玩版支持下方的 JSON 备份与精灵图下载。Windows 打包不在此演示中运行。'};
 enhanceDemo();
 
-function confirmDemo(message){return new Promise(resolve=>{const d=document.createElement("dialog");d.className="demo-guide";const title=document.createElement("h2");title.textContent="确认演示操作";const p=document.createElement("p");p.textContent=message;const yes=document.createElement("button"),no=document.createElement("button");yes.className="button button-dark";no.className="button button-outline";yes.textContent="继续";no.textContent="取消";const finish=async value=>{await closeMotionDialog(d);d.remove();resolve(value)};yes.onclick=()=>finish(true);no.onclick=()=>finish(false);d.addEventListener("cancel",e=>{e.preventDefault();void finish(false)});d.append(title,p,yes,no);document.body.append(d);void openMotionDialog(d)})}
+function confirmDemo(message,heading="确认操作",accept="继续"){return new Promise(resolve=>{const d=document.createElement("dialog");d.className="demo-guide";const title=document.createElement("h2");title.textContent=heading;const p=document.createElement("p");p.textContent=message;const yes=document.createElement("button"),no=document.createElement("button");yes.className="button button-dark";no.className="button button-outline";yes.textContent=accept;no.textContent="取消";const finish=async value=>{await closeMotionDialog(d);d.remove();resolve(value)};yes.onclick=()=>finish(true);no.onclick=()=>finish(false);d.addEventListener("cancel",e=>{e.preventDefault();void finish(false)});d.append(title,p,yes,no);document.body.append(d);void openMotionDialog(d)})}
