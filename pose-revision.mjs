@@ -15,14 +15,14 @@ export function replaceSelectedPose(action,index,image){
 }
 
 export async function openPoseRevision({image,request,isCurrent,apply}){
- const dialog=document.createElement('dialog');dialog.className='pose-revision';
- dialog.innerHTML=`<header><div><span class="eyebrow">逐帧编辑 · FRAME EDITOR</span><h2>编辑细节 · Edit details</h2></div><button id="rev-close" class="icon-button" aria-label="关闭编辑">×</button></header>
- <p>标记需要修复的区域，描述修改，并对比确认效果。</p>
+ const dialog=document.createElement('dialog');dialog.className='pose-revision pf-dialog-layout';dialog.setAttribute('aria-labelledby','rev-title');
+ dialog.innerHTML=`<header class="dialog-head"><div><span class="eyebrow">逐帧编辑 · FRAME EDITOR</span><h2 id="rev-title">编辑细节 · Edit details</h2></div><button type="button" id="rev-close" class="icon-button dialog-close" aria-label="关闭编辑">×</button></header>
+ <div class="dialog-scroll"><p>标记需要修复的区域，描述修改，并对比确认效果。</p>
  <div class="revision-controls"><div class="revision-option"><span>修改范围 · Scope</span><div class="pixel-segments" role="group" aria-label="修改范围 · Scope"><button type="button" data-rev-scope="marked" aria-pressed="true">选区</button><button type="button" data-rev-scope="frame" aria-pressed="false">整帧</button></div><select id="rev-scope" hidden aria-label="修改范围"><option value="marked">选区</option><option value="frame">整帧</option></select></div><div class="revision-option"><span>标记工具 · Tool</span><div class="pixel-segments" role="group" aria-label="标记工具 · Tool"><button type="button" data-rev-tool="brush" aria-pressed="true">画笔</button><button type="button" data-rev-tool="box" aria-pressed="false">框选</button></div><select id="rev-tool" hidden aria-label="标记工具"><option value="brush">画笔</option><option value="box">框选</option></select></div><label>笔刷大小 · Size <input id="rev-size" type="range" min="4" max="80" value="24"></label><button id="rev-undo">撤销</button><button id="rev-clear">清空</button></div>
  <div class="revision-images"><figure><figcaption>修改前 · Before</figcaption><canvas id="rev-mark" width="320" height="320" aria-label="Mark the area to revise using the mouse or touch. Choose whole selected frame to revise without drawing."></canvas></figure><figure><figcaption>预览效果 · After</figcaption><img id="rev-after" alt="Revision preview"></figure></div>
  <label class="field"><span class="field-label">需要修改什么 · What should change?</span><textarea id="rev-prompt" class="input" maxlength="1000" placeholder="例如：修复耳朵轮廓，保持表情、姿势和位置不变。"></textarea></label>
  <p id="rev-status" role="status">仅替换标记区域的像素，其他帧不变。AI 提供修复方案，Petform 保留周围像素。</p>
- <footer><button id="rev-generate" class="button button-dark">生成修复预览</button><button id="rev-apply" class="button button-olive" disabled>应用此帧</button></footer><p class="fine-print">修复会将描述、原图、当前帧和选区发送给 OpenAI 并消耗额度。应用后需重新确认动作，可在当前帧工具中撤销。局部修复保持位置和比例不变；调整位置请回到画布直接拖动。</p>`;
+ <footer><button id="rev-generate" class="button button-dark">预览修复</button><button id="rev-apply" class="button button-olive" disabled>应用此帧</button></footer><p class="fine-print">预览会消耗图像服务额度；关闭即放弃预览。应用后需重新确认动作，可在当前帧工具中撤销。局部修复保持位置和比例不变；调整位置请回到画布直接拖动。</p></div>`;
  document.body.append(dialog);const $=s=>dialog.querySelector(s),surface=$('#rev-mark'),ctx=surface.getContext('2d'),base=document.createElement('canvas'),mask=document.createElement('canvas');
  base.width=mask.width=320;base.height=mask.height=320;const bx=base.getContext('2d'),mx=mask.getContext('2d');
  let candidate=null,pending=false,stroke=null,history=[];const original=new Image();original.src=image;try{await original.decode()}catch(e){dialog.remove();throw e}bx.drawImage(original,0,0,320,320);$('#rev-after').src=image;

@@ -76,7 +76,7 @@ form.onsubmit=async event=>{
    const data=await send('connect',code.value.trim().toLowerCase(),{mode},AbortSignal.any([attempt.signal,AbortSignal.timeout(20000)]));
    if(attempt.signal.aborted||dialog.inert)return;
    if(data.mode!==mode||!/^[a-f0-9]{64}$/.test(data.token))throw new Error('请重新下载本机助手。');
-   change({token:data.token,name:mode==='api'?'OpenAI API':'Codex'});
+   change({styles:data.styles===true,token:data.token,name:mode==='api'?'OpenAI API':'Codex'});
    await closeMotionDialog(dialog);
  }catch(e){note.textContent=e.message}
  finally{if(connecting===attempt)connecting=null;submit.disabled=false}
@@ -101,6 +101,7 @@ open.onclick=openProviderSettings;
 export function cancelGeneration(){job?.abort()}
 export async function generate(body){
  if(!session||job)throw new Error('请先连接图像服务并等待当前任务结束。');
+ if(!session.styles&&(body.kind==='style'||body.styleId!=='pixel-classic'||body.matteColor!=='auto'))throw new Error('此风格或底色需要新版助手。请断开连接，重新下载并启动助手。');
  job=new AbortController();
  try{
   const data=await send('generate',session.token,body,AbortSignal.any([job.signal,AbortSignal.timeout(340000)]));

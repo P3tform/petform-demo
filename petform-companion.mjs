@@ -171,11 +171,18 @@ function artRequest(body){
     return v.trim();
   };
   let grid=poseGrid(6),size='1024x1024',brief;
-  const common='Draw crisp, chunky pixel art. Use a single perfectly flat, solid contrasting background for local removal. No shadows, scenery, lettering, labels or grid lines. Leave generous empty margins around each complete silhouette. ';
+  const drawing=body.styleId==='match-upload'?'Match the style, line weight and rendering of the supplied image.':
+    body.styleId==='sticker-chibi'?'Draw a clean chibi sticker with smooth contours.':'Draw crisp, chunky pixel art.';
+  const colors=new Map([['green','#00FF00'],['blue','#0000FF'],['magenta','#FF00FF'],['peach','#F0E6D2']]);
+  const common=drawing+' Use a single perfectly flat, solid '+(colors.get(body.matteColor)||'contrasting')+' background for local removal. No shadows, scenery, lettering, labels or grid lines. Leave generous empty margins around each complete silhouette. ';
   if(kind==='character'){
     const text=field('prompt');
     if(!text)throw new CodexError('请先描述角色。');
+    if(body.styleId==='match-upload')add('reference.png',image);
     brief='One centered full-body desktop pet in a neutral pose. Description: '+text;
+  }else if(kind==='style'){
+    add('reference.png',image);
+    brief='Restyle the supplied pet as one centered character. Preserve its proportions, markings, palette and clothing. '+field('styleNotes');
   }else if(kind==='frames'){
     add('reference.png',image);
     const count=body.poseCount;
@@ -317,7 +324,7 @@ export function companion(bridge,mode,reportCode){
         token=randomBytes(32).toString('hex');
         expires=Date.now()+3600000;
         rotate();
-        return send(200,{token,mode});
+        return send(200,{token,mode,styles:true});
       }
       const result=await bridge.generate(body,signal);
       signal.throwIfAborted();

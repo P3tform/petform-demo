@@ -1,4 +1,5 @@
-import {TRIGGERS,actionLabel,frameDuration,framePhase,lockedFrame} from './core.mjs';
+import {STYLE_NAMES,DEFAULT_STYLE,GENERATION_BACKGROUNDS} from './style-baseline.mjs';
+import {TRIGGERS,combineActions,triggeredActions,exportableAction,actionLabel,frameDuration,framePhase,lockedFrame,timelineSlots,interiorSlots} from './core.mjs';
 const phaseLabel=(a,i)=>({Play:'播放 · Play',Enter:'进入 · Enter',Exit:'退出 · Exit',Loop:'循环 · Loop'}[framePhase(a,i)]);
 
 const $=s=>document.querySelector(s);
@@ -8,23 +9,271 @@ const button=(text,fn,cls='button button-outline')=>{const b=el('button',cls,tex
 const move=(parent,...nodes)=>nodes.flat().filter(Boolean).forEach(n=>parent.append(typeof n==='string'?$(n):n));
 const field=id=>$(id)?.closest('label.field');
 function group(title,...nodes){const n=el('section','context-group');n.append(el('h2','',title));move(n,...nodes);return n}
+function actionDialog(title,submitLabel){
+ const dialog=el('dialog','action-dialog pf-dialog-layout');
+ dialog.setAttribute('aria-label',title);
+ const header=el('header','dialog-head'),body=el('div','dialog-scroll'),footer=el('footer','dialog-actions');
+ const close=button('×',()=>closeMotionDialog(dialog),'icon-button dialog-close');
+ close.setAttribute('aria-label','关闭 · Close');
+ const submit=button(submitLabel,null,'button button-dark');
+ header.append(el('h2','',title),close);footer.append(submit);dialog.append(header,body,footer);
+ dialog.onclose=()=>dialog.remove();
+ document.body.append(dialog);
+ return {dialog,body,submit};
+}
+
+export function openIdleGroup(project,apply){
+ const {dialog,body,submit}=actionDialog('随机待机 · Random idle','保存待机组 · Save');
+ const preferred=el('select','input');preferred.id='default-idle';
+ preferred.add(new Option('自动 · 优先使用内置待机',''));
+ const field=el('label','field');field.append(el('span','field-label','默认待机 · Default idle'),preferred);
+ const note=el('p','fine-print');note.setAttribute('aria-live','polite');
+ body.append(field,note,el('p','fine-print','每 8 秒从已确认的待机动画中随机选择，多个动画时避免连续抽到同一个。'));
+ const list=el('div','idle-choices'),count=el('p','idle-count');
+ count.setAttribute('aria-live','polite');
+ const inputs=[],labels=new Map();
+ function update(){
+  const selected=inputs.filter(input=>input.checked);
+  const ready=selected.filter(input=>exportableAction(project,input.value));
+  if(!selected.some(input=>input.value===preferred.value))preferred.value='';
+  for(const input of inputs){
+   const {label,status,trigger}=labels.get(input);
+   const role=input.checked?(input.value===preferred.value?'默认待机':'随机待机'):trigger==='idle'?'手动':TRIGGERS[trigger].split(' · ')[0];
+   label.textContent=role+' · '+status;
+  }
+  note.textContent=preferred.value&&!exportableAction(project,preferred.value)?'所选动画确认后生效，之前使用自动待机。':'默认待机循环播放。其他待机每次播放一遍，然后回到默认待机。指定后会自动勾选。';
+  count.textContent=ready.length+' 个可播放 · '+(selected.length-ready.length)+' 个待确认';
+ }
+ for(const [id,a] of Object.entries(project.actions)){
+  const row=el('label','idle-choice'),check=el('input'),image=el('img');
+  check.type='checkbox';check.value=id;check.checked=a.trigger==='idle';check.onchange=update;
+  check.setAttribute('aria-label',actionLabel(project,id));inputs.push(check);
+  image.alt='';image.src=a.frames[Math.floor(a.frames.length/2)]||project.reference.image;
+  const status=exportableAction(project,id)?'已确认':a.frames.length?'待确认':'尚无帧';
+  preferred.add(new Option(actionLabel(project,id)+' · '+status,id));
+  const label=el('small');
+  labels.set(check,{label,status,trigger:a.trigger});
+  row.append(check,image,el('span','',actionLabel(project,id)),label);
+  list.append(row);
+ }
+ preferred.value=project.defaultIdle??'';
+ preferred.onchange=()=>{
+  const choice=inputs.find(input=>input.value===preferred.value);
+  if(choice)choice.checked=true;
+  update();
+ };
+ body.append(count,list,el('p','fine-print','勾选会将触发方式改为待机。移出待机组的动画将改为手动。'));
+ update();
+ submit.onclick=()=>{apply(inputs.filter(input=>input.checked).map(input=>input.value),preferred.value||null);closeMotionDialog(dialog)};
+ openMotionDialog(dialog);
+}
+
+export function openCombine(project,current,create){
+ const {dialog,body,submit}=actionDialog('合并动画 · Combine','创建新动画 · Create');
+ const ids=Object.keys(project.actions).filter(id=>project.actions[id].frames.length);
+ body.append(el('p','fine-print','按顺序各播放一遍，保留所有帧。原动画不变，合并后可单独编辑和确认。'));
+ const summary=el('output','combine-summary');
+ function field(label,id,value){
+  const line=el('label','field'),select=el('select','input');
+  select.id=id;
+  for(const key of ids){
+   const option=el('option','',actionLabel(project,key)+' · '+project.actions[key].frames.length+' 帧');
+   option.value=key;select.append(option);
+  }
+  select.value=value;select.onchange=update;
+  line.append(el('span','field-label',label),select);body.append(line);
+  return select;
+ }
+ const firstId=ids.includes(current)?current:ids[0];
+ const first=field('先播放 · First','combine-first',firstId);
+ const second=field('再播放 · Then','combine-second',ids.find(id=>id!==firstId)??firstId);
+ body.append(summary);
+ function update(){
+  submit.disabled=true;
+  if(!ids.length){summary.textContent='先生成或导入动画帧，即可在这里合并。';return}
+  try{
+   const {draft,adjusted}=combineActions(project,first.value,second.value);
+   const seconds=draft.frames.reduce((sum,_,i)=>sum+frameDuration(draft,i),0)/1000;
+   summary.textContent=draft.frames.length+' 帧 · '+seconds.toFixed(2)+' 秒'+(adjusted?' · 部分帧的停留时间超出范围，已调整。':'');
+   submit.disabled=false;
+  }catch(error){summary.textContent=error.message}
+ }
+ update();
+ submit.onclick=()=>{create(first.value,second.value);closeMotionDialog(dialog)};
+ openMotionDialog(dialog);
+}
+function keyframeTrack(a,slots,frame){
+ const track=el('div','timeline-track keyframe-track'),rail=el('div','frames editable-frames keyframe-rail');
+ track.style.minWidth=(slots.length*88-8)+'px';
+ track.append(rail);
+ slots.forEach((image,i)=>{
+  const cell=el('div','frame-cell'),tile=button('',null,'frame slot-tile');
+  const start=i===0&&a.lockStart,end=i===slots.length-1&&a.lockEnd;
+  const position=start?'首帧':end?'尾帧':'第 '+(i+1)+' 帧';
+  cell.dataset.slot=i;tile.draggable=!!image;
+  tile.setAttribute('aria-label',(image?'替换':'上传')+position+' · '+(image?'Replace':'Upload')+' frame '+(i+1));
+  if(image){
+   const thumb=el('img');thumb.src=image;thumb.alt='';thumb.draggable=false;tile.append(thumb);
+   tile.title='拖动交换位置 · Alt + ← / → · Delete';
+  }else{
+   tile.append(el('span','slot-plus','+'),el('span','slot-label',start?'首帧 · First':end?'尾帧 · Last':'上传 · Add'));
+   tile.title=start||end?'留空默认使用已确认原图':'留空由 AI 生成';
+  }
+  const tick=el('span','frame-tick',String(i+1).padStart(2,'0'));
+  const swap=button('替换',null,'button button-outline frame-replace');
+  swap.dataset.replaceFrame=i;
+  swap.setAttribute('aria-label','替换第 '+(i+1)+' 帧图像');
+  swap.title='选择原图、已有姿势或上传图片';
+  const ops=el('div','slot-actions');
+  if(image){
+   const adjust=button('缩放',null,'slot-transform');adjust.title='缩放与锚点对齐';adjust.setAttribute('aria-label','调整第 '+(i+1)+' 帧的缩放与锚点');ops.append(adjust);
+   const clear=button('×',null,'slot-clear');clear.setAttribute('aria-label','清除第 '+(i+1)+' 帧 · Clear');ops.append(clear);
+  }
+  if(a.frames.length){
+   const reuse=button('用当前帧',null,'slot-reuse');reuse.title='使用时间轴第 '+(frame+1)+' 帧';ops.append(reuse);
+  }
+  cell.append(tile,tick,swap,ops);rail.append(cell);
+ });
+ const file=el('input');file.type='file';file.id='slot-file';file.accept='image/png,image/jpeg,image/webp';file.hidden=true;track.append(file);
+ return track;
+}
+function mattePicker(project){
+ const label=el('label','field'),select=el('select','input');select.id='matte-color';
+ // Keep native selection, keyboard handling and the shared project change handler.
+ const rich=CSS.supports('appearance','base-select')&&'HTMLSelectedContentElement' in window;
+ if(rich){
+  const button=el('button');button.type='button';
+  button.append(el('selectedcontent'));select.append(button);
+ }
+ for(const [id,{label,hex}] of Object.entries(GENERATION_BACKGROUNDS)){
+  if(id==='transparent')continue;
+  const option=el('option','',label);option.value=id;
+  if(hex)option.title=hex;
+  if(rich){
+   const chip=el('span','matte-chip');chip.setAttribute('aria-hidden','true');
+   if(hex)chip.style.backgroundColor=hex;
+   else chip.classList.add(id==='transparent'?'matte-transparent':'matte-auto');
+   option.prepend(chip);
+  }else if(hex){
+   option.style.backgroundColor=hex;option.style.color=id==='blue'?'white':'black';
+  }
+  select.append(option);
+ }
+ select.value=project.matteColor??'auto';
+ if(!select.value)select.value='auto';
+ if(!rich){
+  const preview=()=>{select.style.borderInlineStart='14px solid '+(GENERATION_BACKGROUNDS[select.value]?.hex??'var(--pf-border, #a6ab92)')};
+  label.addEventListener('change',preview);preview();
+ }
+ const hint=el('span','field-hint');hint.id='matte-hint';hint.setAttribute('aria-live','polite');select.setAttribute('aria-describedby',hint.id);
+ const updateHint=()=>{hint.textContent='选择角色身上没有的颜色。生成后将移除底色。'};
+ label.addEventListener('change',updateHint);updateHint();
+ label.append(el('span','field-label','去背底色 · Cutout background'),select,hint);
+ return label;
+}
 function toolSection(title,nodes){const n=el('section','tool-section');n.append(el('h3','',title));move(n,nodes);return n}
 
-export function organizeContextualWorkspace({page,project,action,frame,disclosureState}){
+let disposeWorkspaceGuide=()=>{};
+function workspaceGuide({page,project}){
+ disposeWorkspaceGuide();
+ const wrapper=el('div','workspace-guide');
+ const trigger=button('❓',()=>{},'workspace-guide-trigger');trigger.id='workspace-guide-trigger';
+ trigger.setAttribute('aria-label','制作指南 · Quick guide');trigger.setAttribute('aria-expanded','false');trigger.setAttribute('aria-controls','workspace-guide-panel');
+ const panel=el('section','workspace-guide-panel');panel.id='workspace-guide-panel';panel.hidden=true;panel.setAttribute('popover','manual');panel.setAttribute('aria-labelledby','workspace-guide-title');
+ const head=el('div','workspace-guide-head'),title=el('h2','','制作指南 · Quick guide');title.id='workspace-guide-title';
+ const close=button('×',()=>dismiss(true),'workspace-guide-close');close.setAttribute('aria-label','关闭制作指南');head.append(title,close);
+ const body=el('div','workspace-guide-body');
+ const hasAnimation=Object.keys(project.actions).some(id=>exportableAction(project,id));
+ const hint=page==='character'?(project.reference.empty?'先上传图片，或写下描述生成你的第一只宠物。':project.reference.approved?'形象已经确认，可以进入「制作动画」。':'检查画布中的角色，满意后点击「确认原图」。'):page==='animation'?(!project.reference.approved?'先回到角色页确认原图，再开始制作动画。':hasAnimation?'已有确认的动画。可以继续制作其他动作，或进入试玩。':`选择「本地动作」免费试做，或连接 AI 生成姿势。播放检查后点击「确认动画」。`):(hasAnimation?'试试配置好的互动，满意后点击右上角「导出」。':'可以预览角色；回到动画页制作并确认动作后，再试玩互动。');
+ body.append(el('p','workspace-guide-hint',hint));
+ const steps=[
+  ['character','创建角色 · Character','上传图片或描述角色进行生成。调整形象并确认原图；「生成历史」可以比较、恢复以前的角色。'],
+  ['animation','制作动画 · Animations','在时间轴点击空位或拖入图片，拖动交换位置。描述动作后生成其余姿势，检查并确认动画。'],
+  ['playground','试玩互动 · Playground','试试点击、长按和拖动；专注模式需要先在动画页配置对应动作。'],
+  ['export','导出宠物 · Export','下载 JSON 备份，可在完整版中打开并导出 Windows 桌宠。'],
+ ];
+ const list=el('ol','workspace-guide-steps');
+ for(const [id,label,description] of steps){const item=el('li',id===page?'is-current':'');if(id===page)item.setAttribute('aria-current','step');item.append(el('h3','',label),el('p','',description));list.append(item)}
+ body.append(list,el('p','workspace-guide-tip','生成时可点击「取消」停止等待；「收起」会让生成继续运行。'),el('p','workspace-guide-tip','悬停或键盘聚焦 ❓ 查看；点击可固定展开，按 Esc 或点击 × 关闭。'));
+ panel.append(head,body);wrapper.append(trigger,panel);
+ let opened=false,pinned=false,closeTimer=0,suppressFocus=false;
+ function position(){
+  if(!opened)return;
+  const anchor=trigger.getBoundingClientRect();
+  if(anchor.bottom<0||anchor.top>window.innerHeight){dismiss();return}
+  const below=window.innerHeight-anchor.bottom-20,above=anchor.top-20,useBelow=below>=Math.min(280,above);
+  panel.style.maxHeight=Math.max(80,Math.min(window.innerHeight-24,useBelow?below:above))+'px';
+  const box=panel.getBoundingClientRect();
+  const left=Math.max(12,Math.min(anchor.right-box.width,window.innerWidth-box.width-12));
+  const top=Math.max(12,useBelow?anchor.bottom+8:anchor.top-box.height-8);
+  panel.style.left=left+'px';panel.style.top=top+'px';
+ }
+ function show(){
+  clearTimeout(closeTimer);if(opened)return;opened=true;panel.hidden=false;
+  if(panel.showPopover)panel.showPopover();trigger.setAttribute('aria-expanded','true');position();
+ }
+ function dismiss(returnFocus=false){
+  clearTimeout(closeTimer);if(!opened)return;opened=false;pinned=false;
+  if(panel.hidePopover&&panel.matches(':popover-open'))panel.hidePopover();panel.hidden=true;trigger.setAttribute('aria-expanded','false');
+  if(returnFocus){suppressFocus=true;trigger.focus({preventScroll:true});suppressFocus=false}
+ }
+ function leave(){clearTimeout(closeTimer);closeTimer=setTimeout(()=>{if(!pinned&&!wrapper.matches(':hover')&&!wrapper.contains(document.activeElement))dismiss()},180)}
+ trigger.onclick=()=>{if(pinned)dismiss();else{show();pinned=true}};
+ trigger.onfocus=()=>{if(!suppressFocus)show()};
+ wrapper.addEventListener('pointerenter',event=>{if(event.pointerType!=='touch')show()});
+ wrapper.addEventListener('pointerleave',leave);
+ panel.addEventListener('pointerenter',()=>clearTimeout(closeTimer));panel.addEventListener('pointerleave',leave);
+ wrapper.addEventListener('focusout',event=>{if(!wrapper.contains(event.relatedTarget))dismiss()});
+ const escape=event=>{if(opened&&event.key==='Escape'){event.preventDefault();event.stopPropagation();dismiss(true)}};
+ const outside=event=>{if(opened&&!wrapper.contains(event.target))dismiss()};
+ document.addEventListener('keydown',escape);document.addEventListener('pointerdown',outside);
+ window.addEventListener('resize',position);window.addEventListener('scroll',position,true);
+ disposeWorkspaceGuide=()=>{dismiss();clearTimeout(closeTimer);document.removeEventListener('keydown',escape);document.removeEventListener('pointerdown',outside);window.removeEventListener('resize',position);window.removeEventListener('scroll',position,true)};
+ return wrapper;
+}
+
+function workspaceProgress({page,project,navigate}){
+ const referenceReady=!!project.reference.approved&&!project.reference.empty;
+ const animations=Object.keys(project.actions).filter(id=>project.actions[id].frames.length);
+ const approved=animations.filter(id=>exportableAction(project,id)).length;
+ const animationReady=approved>0&&approved===animations.length;
+ const steps=[
+  {page:'character',label:'创建角色',english:'Character',done:referenceReady,status:referenceReady?'已确认':project.reference.empty?'待创建':'待确认'},
+  {page:'animation',label:'制作动画',english:'Animations',done:animationReady,status:animations.length?(animationReady?'已确认 '+approved+' 个':'待确认动画'):'待制作'},
+  {page:'playground',label:'试玩与导出',english:'Playground & export',done:false,status:page==='playground'&&referenceReady?'可导出':approved?'待试玩':'未开始'},
+ ];
+ const nav=el('nav','creation-progress');nav.setAttribute('aria-label','创作进度 · Creation progress');
+ const list=el('ol','creation-steps');
+ steps.forEach((step,index)=>{
+  const current=step.page===page;
+  const item=el('li','creation-step'+(step.done?' is-complete':'')+(current?' is-current':''));
+  item.dataset.step=step.page;
+  const control=button('',()=>navigate(step.page),'creation-step-button');
+  control.disabled=!!project.reference.empty&&index>0;
+  control.setAttribute('aria-label',step.label+' · '+step.english+' · '+step.status);
+  if(current)control.setAttribute('aria-current','step');
+  const dot=el('span','creation-step-dot');dot.setAttribute('aria-hidden','true');
+  control.append(dot,el('span','creation-step-label',step.label),el('span','creation-step-status',step.status));
+  item.append(control);list.append(item);
+ });
+ nav.append(list);return nav;
+}
+
+export function organizeContextualWorkspace({page,project,action,frame,disclosureState,navigate,replaceFrameFromFile,previousStrips={}}){
  const inspector=$('main .inspector');if(!inspector)return;
  document.body.dataset.workspace=page;
  const intro=$('main .intro'),heading=$('.workspace-heading');
- if(intro&&heading){heading.replaceChildren(intro.querySelector('h1'));if(page!=='animation'&&intro.querySelector('p'))heading.append(intro.querySelector('p'));intro.remove()}
+ if(intro&&heading){const title=intro.querySelector('h1');title.classList.add('workspace-page-title');const row=el('div','workspace-heading-row');row.append(workspaceProgress({page,project,navigate}),workspaceGuide({page,project}));heading.replaceChildren(title,row);intro.remove()}
  if(page==='character'){
   const name=field('#pet-name');name.classList.add('character-name');$('.panel-head h2').replaceWith(name);name.querySelector('span').textContent='角色名称 · Character name';
   const upload=$('#upload-image'),approve=$('#approve-reference');
-  const ai=group('AI 创作 · Create with AI',field('#character-prompt'),'#generate-character','#character-ai-status');
+  const ai=group('AI 创作 · Create with AI',field('#character-prompt'),mattePicker(project),'#generate-character','#open-character-history','#character-ai-status');
   const versions=[...inspector.querySelectorAll('.version-row')];
   const notes=el('p','fine-print','上传的图片会保留；比较修改效果后再选择原图。');
-  inspector.replaceChildren(group(project.reference.approved?'你的角色 · Your character':'从图片开始 · Start with an image',upload,notes),ai);
+  inspector.replaceChildren(group(project.reference.approved?'你的角色 · Your character':'从图片开始 · Start with an image',upload,notes,field('#pet-style'),'#restyle-pet'),ai);
   if(versions.length)inspector.append(group('版本历史 · Version history',versions));
   const foot=$('.stage-foot');foot.append(approve);approve.classList.remove('full');
-  const style=el('p','fine-print','像素宠物 · 320 × 320 · 透明背景');inspector.append(style);
+  const style=el('p','fine-print',STYLE_NAMES[project.styleId??DEFAULT_STYLE]+' · 320 × 320 · 透明背景');inspector.append(style);
   return;
  }
  if(page==='playground'){
@@ -38,10 +287,23 @@ export function organizeContextualWorkspace({page,project,action,frame,disclosur
   stage.querySelector('.stage-label').textContent='桌面效果 · Desktop';stage.querySelector('.stage-corner').textContent='模拟预览';stage.querySelector('.stage-caption').textContent='拖动换位置，点击或长按试试互动。';
   const window=el('div','desktop-window');window.setAttribute('aria-hidden','true');window.innerHTML='<div class="desktop-window-title"><span>我的工作台 · Workspace</span><span>−　□　×</span></div><div class="desktop-window-content"><span class="desktop-note-icon">✦</span><span class="desktop-line"></span><span class="desktop-line short"></span><span class="desktop-line"></span></div>';stage.prepend(window);
   const taskbar=el('div','desktop-taskbar');taskbar.setAttribute('aria-hidden','true');taskbar.innerHTML='<div class="desktop-taskbar-apps"><span class="desktop-start"><i></i><i></i><i></i><i></i></span><span class="desktop-folder"></span><span class="desktop-app-window"></span><span class="desktop-taskbar-pet">Petform</span></div><span class="desktop-tray">⌃　♪　▰ <span>09:41</span></span>';stage.append(taskbar);
+  const tools=el('section','project-batch-tools');
+  const info=el('div'),batchSummary=el('p','fine-print');batchSummary.id='project-batch-summary';
+  info.append(el('h2','','批量处理 · Batch'),batchSummary);
+  const colors=button('匹配原色',null),cutout=button('批量去背',null),undo=button('撤销整批',null,'text-button');
+  colors.id='project-colors';cutout.id='project-cutout';undo.id='project-batch-undo';
+  for(const control of [colors,cutout])control.setAttribute('aria-haspopup','dialog');
+  tools.append(info,undo,colors,cutout);stage.closest('.panel').append(tools);
   const custom=[...inspector.querySelectorAll('[data-play-custom]')];const actions=group('你的动作 · Your actions',custom,'#release-custom','#to-animations');
-  const quiet=$('#quiet-toggle').closest('.routine');const demo=group('专注预览 · Focus preview','#focus-action',quiet,el('p','fine-print','浏览器内演示，持续 30 秒。'));
+  const quiet=$('#quiet-toggle').closest('.routine'),help=el('p','fine-print');help.id='focus-help';help.setAttribute('role','status');const demo=group('专注预览 · Focus preview','#focus-action',quiet,help);
   const summary=el('p','fine-print','试玩效果可能包含示例互动；导出仅包含你已确认的动画。');
-  demo.classList.add('focus-preview');inspector.replaceChildren(actions,demo,summary);
+  const edge=button('屏幕边缘',null),dialogue=button('宠物台词',null);
+  edge.id='edit-edges';dialogue.id='edit-dialogue';
+  for(const item of [edge,dialogue])item.setAttribute('aria-haspopup','dialog');
+  const controls=el('div','behavior-buttons');controls.append(edge,dialogue);
+  const details=el('p','fine-print');details.id='behavior-summary';
+  const behavior=group('桌面行为 · Behavior',controls,details);
+  demo.classList.add('focus-preview');inspector.replaceChildren(behavior,actions,demo,summary);
   return;
  }
  if(page==='animation'){
@@ -66,7 +328,13 @@ export function organizeContextualWorkspace({page,project,action,frame,disclosur
    add.textContent='+';add.title='新动画 · New animation';add.setAttribute('aria-label',add.title);add.className='tab-icon tab-new';
    const restore=button('↶',null,'tab-icon tab-restore');restore.id='restore-action';restore.hidden=true;restore.title='撤销删除 · Restore animation';restore.setAttribute('aria-label',restore.title);
    tabs.replaceChildren(strip,add,restore);tabs.classList.add('browser-tabs');head.replaceChildren(tabs);head.classList.add('animation-preview-head');
-   queueMicrotask(()=>{const tab=strip.querySelector('.active');if(!tab)return;const t=tab.getBoundingClientRect(),r=strip.getBoundingClientRect();if(t.left<r.left)strip.scrollLeft+=t.left-r.left;else if(t.right>r.right)strip.scrollLeft+=t.right-r.right});
+   const arrows=bindStrip(strip,'动画标签');
+   strip.after(arrows);
+   queueMicrotask(()=>{
+    if(!strip.isConnected)return;
+    strip.scrollLeft=previousStrips.tabs??0;
+    if(previousStrips.action!==action)revealItem(strip,strip.querySelector('.active'));
+   });
   }
  }
  if(page!=='animation'||!project.reference.approved)return;
@@ -76,21 +344,37 @@ export function organizeContextualWorkspace({page,project,action,frame,disclosur
  const tools=has?$('#frame-left').parentElement:null,reuse=has?$('#frame-reuse').parentElement:null;
  const locks=$('#lock-start').closest('.review-list');const loop=$('.loop-controls');
  const approve=$('#approve-action'),undo=$('#undo-animation');
- const generate=group('创建动画 · Create animation',retained.prompt,retained.count,'#generate-ai','#ai-status');
- generate.append(el('p','fine-print','使用「本地动作」无需连接。AI 生成会上传原图及描述，并使用账户额度。'));
+ const slots=timelineSlots(a),planning=!has||disclosureState.get('plan:'+action);
+ const poses=el('div','key-pose-control');
+ if(has){
+  const toggle=button(planning?'返回动画 · Back to frames':'编辑关键帧 · Keyframes',null,'button button-outline full');
+  toggle.id='edit-keyframes';poses.append(toggle);
+ }
+ poses.append(el('p','fine-print',planning?'锁定的首尾帧留空时使用原图。自定义首尾帧立即生效，中间关键帧在下次生成时生效。':'生成时保留 '+slots.filter(Boolean).length+' 个自定义关键帧。'));
+ const generate=group('创建动画 · Create animation',retained.prompt,retained.count,poses,mattePicker(project),'#generate-ai','#ai-status');
+ generate.append(el('p','fine-print',interiorSlots(a).every(Boolean)?'姿势已填满，直接应用即可，不会消耗图像服务额度。':'内置样例免费。连接 AI 后，生成姿势会发送原图与动作描述，并消耗账户额度。'));
  retained.prompt.querySelector('.field-label').textContent='动作描述 · Direction';retained.prompt.querySelector('.field-hint').textContent='描述动作，以及哪些部位应保持不动。';retained.count.querySelector('.field-hint').textContent='用于下次生成；姿势越多，细节可能越少。';
  const imports=el('div','creation-alternatives');move(imports,'#import-frames','#build-motion');imports.querySelector('#build-motion').textContent='本地动作';imports.querySelector('#build-motion').className='button button-outline full';imports.querySelector('#import-frames').textContent='导入姿势';
- const more=el('div','generation-utilities');move(more,'#recover-ai','#check-ai');more.querySelector('#recover-ai').textContent='恢复图集';more.querySelector('#recover-ai').title='重新载入本页最近一次匹配的图集，不发起生成请求';more.querySelector('#recover-ai').className='button button-outline';generate.querySelector('#generate-ai').after(more);
+ const more=el('div','generation-utilities'),links=el('div','generation-utility-links');move(links,'#check-ai','#preview-celebration');move(more,'#recover-ai',links);more.querySelector('#recover-ai').textContent='恢复图集';more.querySelector('#recover-ai').title='恢复最近保存的图集并修正构图，不发起新的生成请求';more.querySelector('#recover-ai').className='button button-outline';generate.querySelector('#generate-ai').after(more);
  const interaction=group('触发方式 · When to play',retained.trigger);interaction.classList.add('interaction-settings');retained.trigger.hidden=true;
  const trigger=retained.trigger.querySelector('select'),tiles=el('div','interaction-tiles');tiles.setAttribute('role','group');tiles.setAttribute('aria-label','触发方式 · When to play');
- const shortLabels={manual:'手动',idle:'待机',click:'点击',hold:'长按',drag:'拖动'};
+ const shortLabels={manual:'手动',idle:'待机',click:'点击',hold:'长按',drag:'拖动',focus:'专注'};
  for(const [value,label] of Object.entries(TRIGGERS)){
   const tile=button('',()=>{trigger.value=value;change(trigger);sync()},'interaction-tile');tile.dataset.trigger=value;tile.setAttribute('aria-label',shortLabels[value]);tile.title=shortLabels[value];
-  const icon=el('img','interaction-icon');icon.src=INTERACTION_ICONS[value];icon.alt='';icon.width=40;icon.height=40;tile.append(icon,el('span','',shortLabels[value]));tiles.append(tile);
+  const icon=el('img','interaction-icon');icon.src=value==='focus'?PLAYGROUND_ICONS.focus:INTERACTION_ICONS[value];icon.alt='';icon.width=40;icon.height=40;tile.append(icon,el('span','',shortLabels[value]));tiles.append(tile);
  }
- function sync(){for(const tile of tiles.children)tile.setAttribute('aria-pressed',String(tile.dataset.trigger===trigger.value))}
- interaction.append(tiles,el('p','fine-print','选择动画的触发方式，确认后即可在试玩区体验。'));sync();
- inspector.replaceChildren(generate,imports,interaction);
+ const groups=el('div','animation-groups'),idle=button('',null),combine=button('合并动画',null);
+ idle.id='idle-group';combine.id='combine-actions';groups.append(idle,combine);
+ function sync(){
+  for(const tile of tiles.children)tile.setAttribute('aria-pressed',String(tile.dataset.trigger===trigger.value));
+  idle.textContent='随机待机 · '+triggeredActions(project,'idle').length;
+  idle.title='管理随机待机动画 · 已确认数量';
+ }
+ interaction.append(tiles,el('p','fine-print','选择触发方式并确认动画。专注会循环播放所选动画，结束时播放退出帧。'));sync();
+ if(!has){
+  imports.querySelector('#build-motion').textContent='本地动作 · 免费';
+  inspector.replaceChildren(imports,generate,groups,interaction);
+ }else inspector.replaceChildren(groups,generate,imports,interaction);
  document.body.dataset.animationState=has?'review':'create';
  // Naming belongs to the animation, rather than an unrelated tools menu.
 
@@ -98,7 +382,7 @@ export function organizeContextualWorkspace({page,project,action,frame,disclosur
 
  // Retain the existing model controls and event handlers; visual controls dispatch their changes.
  const backing=el('div');backing.hidden=true;backing.append(locks);if(loop)backing.append(loop);if(reuse)backing.append(reuse);timeline.append(backing);
- const timelineHead=$('.timeline-header');timelineHead.querySelector('b').textContent='时间轴 · Timeline';timelineHead.querySelector('span').textContent=has?a.frames.length+' 帧 · '+(a.frames.reduce((sum,_,i)=>sum+frameDuration(a,i),0)/1000).toFixed(2)+'s':'设置动作的开始与结束';
+ const timelineHead=$('.timeline-header');timelineHead.querySelector('b').textContent='时间轴 · Timeline';timelineHead.querySelector('span').textContent=has?a.frames.length+' 帧 · '+(a.frames.reduce((sum,_,i)=>sum+frameDuration(a,i),0)/1000).toFixed(2)+'s':'自定义关键帧 · Keyframes';
  timeline.querySelectorAll(':scope > p').forEach(n=>n.remove());
 
  retained.playback.hidden=true;
@@ -132,11 +416,10 @@ export function organizeContextualWorkspace({page,project,action,frame,disclosur
  retained.duration.querySelector('.field-label').firstChild.textContent='基础时长 · Duration · ';retained.duration.querySelector('.field-hint').textContent='保存的基础时长；单帧停留可延长实际播放时间。';
  $('#speed').setAttribute('aria-label','仅调整预览速度');$('#speed').title='仅改变预览速度，不影响导出的时长';const speedLabel=el('label','preview-speed');speedLabel.append(el('span','preview-speed-label','速度'));$('#speed').before(speedLabel);speedLabel.append($('#speed'));
 
- function endpoint(which,host){const input=which==='first'?$('#lock-start'):$('#lock-end');const active=input.checked;const b=button(active?'原图':'使用原图',()=>{input.checked=!active;change(input);document.querySelector('[data-endpoint="'+which+'"]')?.focus()},'endpoint-lock');const icon=document.createElementNS('http://www.w3.org/2000/svg','svg');icon.setAttribute('viewBox','0 0 16 16');icon.setAttribute('aria-hidden','true');icon.innerHTML='<path d="M4 7V5a4 4 0 0 1 8 0'+(active?'v2':'')+'M3 7h10v7H3zM8 10v2"/>';b.prepend(icon);b.dataset.endpoint=which;b.setAttribute('aria-pressed',String(active));b.setAttribute('aria-label',(active?'解锁':'使用原图作为')+(which==='first'?'首帧':'尾帧'));b.title=active?'解锁此端点后即可编辑':has?'用已确认原图替换此端点，可以撤销。':'在此端点加入已确认原图';host.append(b)}
+ function endpoint(which,host){const input=which==='first'?$('#lock-start'):$('#lock-end');const active=input.checked;const b=button(active?(a[which+'Pose']?'自定义':'原图'):'使用原图',()=>{input.checked=!active;change(input);document.querySelector('[data-endpoint="'+which+'"]')?.focus()},'endpoint-lock');const icon=document.createElementNS('http://www.w3.org/2000/svg','svg');icon.setAttribute('viewBox','0 0 16 16');icon.setAttribute('aria-hidden','true');icon.innerHTML='<path d="M4 7V5a4 4 0 0 1 8 0'+(active?'v2':'')+'M3 7h10v7H3zM8 10v2"/>';b.prepend(icon);if(host.classList.contains('plan-tools'))b.append(document.createTextNode(which==='first'?' · 首帧':' · 尾帧'));
+ b.dataset.endpoint=which;b.setAttribute('aria-pressed',String(active));b.setAttribute('aria-label',(active?'解锁':'使用原图作为')+(which==='first'?'首帧':'尾帧'));b.title=active?'解锁以移动或替换；魔棒去背无需解锁':has?'用已确认原图替换此端点，可以撤销。':'在此端点加入已确认原图';host.append(b)}
  if(has){
-  [...rail.querySelectorAll('[data-frame]')].forEach((b,i)=>{const cell=el('div','frame-cell');b.before(cell);cell.append(b);const small=b.querySelector('small');small.remove();const tick=el('span','frame-tick',String(i+1).padStart(2,'0'));tick.setAttribute('aria-hidden','true');cell.append(tick);b.setAttribute('aria-pressed',String(i===frame));const swap=button('替换',()=>{const left=$('.timeline-scroll')?.scrollLeft||0;b.click();if($('.timeline-scroll'))$('.timeline-scroll').scrollLeft=left;openPosePicker(project,i)},'button button-outline frame-replace');swap.dataset.replaceFrame=i;swap.disabled=lockedFrame(a,i);swap.setAttribute('aria-label','替换第 '+(i+1)+' 帧图像');swap.title=swap.disabled?'请先解锁此原图帧':'替换此帧图像';cell.append(swap);if(i===0)endpoint('first',cell);if(i===a.frames.length-1)endpoint('last',cell)});
- }else{
-  rail.classList.add('empty-timeline');for(const which of ['first','last']){const cell=el('div','endpoint-placeholder');cell.append(el('span','',which==='first'?'首帧 · First':'尾帧 · Last'));const img=el('img');img.src=project.reference.image;img.alt='已确认原图 · Original';cell.append(img);endpoint(which,cell);rail.append(cell);if(which==='first')rail.append(el('p','','生成的姿势会显示在这里'))}
+  [...rail.querySelectorAll('[data-frame]')].forEach((b,i)=>{const cell=el('div','frame-cell');b.before(cell);cell.append(b);const small=b.querySelector('small');small.remove();const tick=el('span','frame-tick',String(i+1).padStart(2,'0'));tick.setAttribute('aria-hidden','true');cell.append(tick);b.setAttribute('aria-pressed',String(i===frame));const swap=button('替换',()=>{const left=$('.timeline-scroll')?.scrollLeft||0;b.click();if($('.timeline-scroll'))$('.timeline-scroll').scrollLeft=left;openPosePicker(project,i,{replaceFrameFromFile})},'button button-outline frame-replace');swap.dataset.replaceFrame=i;swap.disabled=lockedFrame(a,i);swap.setAttribute('aria-label','替换第 '+(i+1)+' 帧图像');swap.title=swap.disabled?'替换图像需先解锁':'替换此帧图像';cell.append(swap);if(i===0)endpoint('first',cell);if(i===a.frames.length-1)endpoint('last',cell)});
  }
  if(has&&a.playback!=='once'){
   const region=el('section','loop-region');region.setAttribute('aria-label','循环范围 · Loop range');const track=el('div','phase-track');const summary=el('output','loop-summary');
@@ -146,7 +429,7 @@ export function organizeContextualWorkspace({page,project,action,frame,disclosur
   region.append(track,sliders,summary);timeline.append(region);draw();
  }
  if(has){
-  const selection=el('section','selected-frame-tools');selection.setAttribute('aria-label','当前帧工具');selection.append(el('h3','','当前帧 · '+(frame+1)+(lockedFrame(a,frame)?' · 锁定原图':'')));selection.append(tools);
+  const selection=el('section','selected-frame-tools');selection.setAttribute('aria-label','当前帧工具');selection.append(el('h3','','当前帧 · '+(frame+1)+(lockedFrame(a,frame)?' · 已锁定':'')));selection.append(tools);
   const dock=el('div','frame-tools-dock'),handle=button('',null,'frame-tools-handle');
   const chevron=el('span','frame-tools-chevron');chevron.setAttribute('aria-hidden','true');handle.append(chevron);handle.title='当前帧工具';
   selection.id='frame-tools-panel';handle.setAttribute('aria-controls',selection.id);handle.setAttribute('aria-label','当前帧工具 · Frame tools');
@@ -166,20 +449,103 @@ export function organizeContextualWorkspace({page,project,action,frame,disclosur
   hold.setAttribute('aria-label','当前帧停留倍数');hold.title='相对于基础时长除以帧数的倍率';
   holdLabel.title='停留倍率调整当前帧的相对时长；基础时长和帧数也会影响播放。';$('#frame-left').setAttribute('aria-label','向前移动当前帧');$('#frame-right').setAttribute('aria-label','向后移动当前帧');
 
-  const lockHint=el('p','fine-print','在时间轴解锁首尾帧后可编辑。');lockHint.hidden=!lockedFrame(a,frame);selection.append(lockHint);
+  const lockHint=el('p','fine-print','魔棒去背无需解锁；移动、替换请先解锁。');lockHint.hidden=!lockedFrame(a,frame);selection.append(lockHint);
  }
- const scroll=el('div','timeline-scroll'),track=el('div','timeline-track');if(has)track.style.minWidth=(a.frames.length*104+(a.frames.length-1)*8)+'px';rail.before(scroll);scroll.append(track);track.append(rail);timeline.prepend($('.stage-foot'));$('.stage-foot').classList.add('timeline-transport');const region=timeline.querySelector('.loop-region');if(region)scroll.after(region);
+ const scroll=el('div','timeline-scroll'),track=el('div','timeline-track');if(has)track.style.minWidth=(a.frames.length*88+(a.frames.length-1)*8)+'px';rail.before(scroll);scroll.append(track);track.append(rail);timeline.prepend($('.stage-foot'));$('.stage-foot').classList.add('timeline-transport');const region=timeline.querySelector('.loop-region');if(region)scroll.after(region);
  const footer=el('div','timeline-review');const secondary=el('div','review-tools');move(secondary,undo);footer.append(secondary);approve.disabled=!has;approve.textContent=a.approved?'试玩 →':'确认动画';approve.classList.remove('full');footer.append(approve);timeline.append(footer);
  $('.stage-foot').append(approve);if(has){$('.selected-frame-tools').append(secondary);footer.remove()}$('#animation-stage').append($('#compare'));$('#compare').className='button button-outline canvas-align-toggle';
- const hint=el('p','timeline-hint','滚轮逐帧 · Shift + 滚轮横向移动');hint.id='timeline-hint';scroll.before(hint);scroll.setAttribute('aria-describedby',hint.id);
- timeline.hidden=false;$('.stage-foot').hidden=false;$('#undo-animation').textContent='撤销修改';$('#preview-exit').textContent='退出动作';
+ if(planning){
+  track.replaceWith(keyframeTrack(a,slots,frame));
+  timeline.querySelector('.loop-region')?.remove();
+  if($('.frame-tools-dock'))backing.append($('.frame-tools-dock'));
+  $('.timeline-transport').hidden=has;
+  $('#compare').hidden=true;
+  timelineHead.querySelector('b').textContent='关键帧 · Keyframes';
+  timelineHead.querySelector('span').textContent=slots.filter(Boolean).length+' / '+slots.length+' 已放置';
+  const planTools=el('div','plan-tools');
+  for(const which of ['first','last'])endpoint(which,planTools);
+  planTools.append(undo);scroll.after(planTools);
+  footer.remove();
+ }
+ const arrows=bindStrip(scroll,'时间轴');
+ if(has&&!planning){
+  const adjust=button('缩放与锚点',null,'button button-outline');adjust.id='frame-transform';
+  const colors=button('匹配原色',null,'button button-outline');colors.id='frame-colors';
+  colors.setAttribute('aria-haspopup','dialog');adjust.setAttribute('aria-haspopup','dialog');
+  const cutout=button('批量去背',null,'button button-outline');cutout.id='batch-cutout';
+  cutout.setAttribute('aria-haspopup','dialog');
+  const wand=button('魔棒去背',null,'button button-outline');wand.id='frame-wand';
+  wand.setAttribute('aria-haspopup','dialog');
+  const stabilize=button('稳定动画',null,'button button-outline');stabilize.id='stabilize-animation';
+  stabilize.setAttribute('aria-label','稳定动画 · Stabilize animation');stabilize.setAttribute('aria-haspopup','dialog');
+  timelineHead.querySelector('b').after(adjust,stabilize,colors,cutout,wand);
+ }
+ timelineHead.append(arrows);
+ scroll.dataset.mode=planning?'plan':'frames';
+ if(previousStrips.action===action&&previousStrips.mode===scroll.dataset.mode)scroll.scrollLeft=previousStrips.frames;
+ const hint=el('p','timeline-hint',planning?'滚轮横移 · 拖入图片 · 拖动换位 · Alt + ← / → 移动':'滚轮横移 · Alt + 滚轮逐帧 · ← / → 选择帧');hint.id='timeline-hint';scroll.before(hint);scroll.setAttribute('aria-describedby',hint.id);
+ timeline.hidden=false;$('#undo-animation').textContent='撤销修改';$('#preview-exit').textContent='退出动作';
 
 }
-function openPosePicker(project,frame){
+// A draft has no playable frames yet. Include its placed poses without
+// manufacturing frames or offering the destination as its own source.
+export function posePickerSources(project,slot){
+ const groups=[];
+ for(const [id,a] of Object.entries(project.actions)){
+  const choices=a.frames.map((src,i)=>({src,key:id+':'+i,label:'帧 '+(i+1)}));
+  if(slot){
+   const seen=new Set([project.reference.image,...a.frames]);
+   timelineSlots(a).forEach((src,i)=>{
+    if(!src||seen.has(src)||(slot.action===id&&slot.index===i))return;
+    seen.add(src);
+    choices.push({src,key:id+':slot:'+i,label:'关键帧 '+(i+1)});
+   });
+  }
+  if(choices.length)groups.push({name:actionLabel(project,id),choices});
+ }
+ return groups;
+}
+
+export function openPosePicker(project,frame,{replaceFrameFromFile,slot}){
+ function choose(src,key){
+  closeMotionDialog(dialog);
+  if(slot)return slot.place(src);
+  if(!key)return $('#frame-original').click();
+  $('#frame-source').value=key;
+  $('#frame-reuse').click();
+ }
  const scrollLeft=$('.timeline-scroll')?.scrollLeft||0;
- const dialog=el('dialog','pose-picker');dialog.setAttribute('aria-label','选择姿势 · Choose a pose');const head=el('header','dialog-head');head.append(el('h2','','选择姿势 · Choose a pose'),button('关闭 · Close ×',()=>closeMotionDialog(dialog)));dialog.append(head,el('p','muted','用原图或已有姿势替换第 '+(frame+1)+' 帧。'));
- const original=button('',()=>{closeMotionDialog(dialog);$('#frame-original').click()},'button button-outline pose-original');const originalImage=el('img');originalImage.src=project.reference.image;originalImage.alt='';original.append(originalImage,el('span','','使用原图 · Original'));dialog.append(original);
- for(const [id,a] of Object.entries(project.actions)){if(!a.frames.length)continue;dialog.append(el('h3','',actionLabel(project,id)));const grid=el('div','pose-picker-grid');a.frames.forEach((src,i)=>{const b=button('',()=>{const select=$('#frame-source');select.value=id+':'+i;closeMotionDialog(dialog);$('#frame-reuse').click()});const img=el('img');img.src=src;img.alt='';b.append(img,el('span','','帧 '+(i+1)));b.dataset.poseSource=id+':'+i;b.setAttribute('aria-label',actionLabel(project,id)+'，帧 '+(i+1));grid.append(b)});dialog.append(grid)}
+ const dialog=el('dialog','pose-picker pf-dialog-layout');dialog.setAttribute('aria-label','选择姿势 · Choose a pose');const head=el('header','dialog-head');const close=button('×',()=>closeMotionDialog(dialog),'icon-button dialog-close');close.setAttribute('aria-label','关闭姿势选择');head.append(el('h2','','选择姿势 · Choose a pose'),close);const body=el('div','dialog-scroll');body.append(el('p','muted','用原图或已有姿势替换第 '+(frame+1)+' 帧。'));dialog.append(head,body);
+ const original=button('',()=>choose(project.reference.image),'button button-outline pose-original');const originalImage=el('img');originalImage.src=project.reference.image;originalImage.alt='';original.append(originalImage,el('span','','使用原图 · Original'));body.append(original);
+ if(replaceFrameFromFile||slot){
+  const file=el('input','');file.type='file';file.accept=slot?'image/png,image/jpeg,image/webp':'image/png,.png';file.hidden=true;file.id='pose-picker-file';
+  const browse=button(slot?'上传图片 · Browse…':'Browse PNG...',()=>file.click(),'button button-outline');browse.id='pose-picker-browse';
+  const status=el('p','fine-print',slot?'PNG、JPEG 或 WebP · 确认去背效果后放入关键帧。':'Transparent PNG recommended. Only this frame will change.');
+  status.setAttribute('role','status');
+  file.onchange=async()=>{
+   const selected=file.files[0];file.value='';if(!selected)return;
+   if(slot){
+    await closeMotionDialog(dialog);
+    return slot.upload(selected);
+   }
+   browse.disabled=true;status.textContent='Reading PNG...';
+   try{
+    if(await replaceFrameFromFile(selected,frame,()=>dialog.open&&dialog.isConnected))closeMotionDialog(dialog);
+   }catch(e){if(dialog.open)status.textContent=e.message;}
+   finally{browse.disabled=false;}
+  };
+  body.prepend(browse,file,status);
+ }
+ for(const {name,choices} of posePickerSources(project,slot)){
+  const grid=el('div','pose-picker-grid');
+  for(const {src,key,label} of choices){
+   const b=button('',()=>choose(src,key)),img=el('img');
+   img.src=src;img.alt='';
+   b.append(img,el('span','',label));b.dataset.poseSource=key;
+   b.setAttribute('aria-label',name+'，'+label);grid.append(b);
+  }
+  body.append(el('h3','',name),grid);
+ }
  dialog.onclose=()=>{dialog.remove();if($('.timeline-scroll'))$('.timeline-scroll').scrollLeft=scrollLeft;document.querySelector('[data-replace-frame="'+frame+'"]')?.focus({preventScroll:true})};document.body.append(dialog);openMotionDialog(dialog);
 }
 
@@ -263,6 +629,7 @@ export function animateTabSelection(previous){
  const strip=document.querySelector('.animation-tab-strip'),selected=strip?.querySelector('.animation-browser-tab.active');
  if(!previous||!selected||motionReduced())return;
  const rect=selected.getBoundingClientRect(),parent=strip.getBoundingClientRect();
+ if(previous.right<=parent.left||previous.left>=parent.right)return;
  const marker=document.createElement('span');marker.className='pf-tab-indicator';marker.setAttribute('aria-hidden','true');
  strip.classList.add('pf-tabs-moving');strip.append(marker);
  const x=rect.left-parent.left+strip.scrollLeft,from=previous.left-parent.left+strip.scrollLeft;
@@ -284,10 +651,100 @@ function animatePlaybackSelection(previous){
 
 export function compactActionLabel(project,id){const label=actionLabel(project,id);return /^(待机|开心|进食|睡眠) · (Idle|Happy|Eating|Sleeping)$/.test(label)?label.split(' · ')[0]:label}
 
+// Leave horizontal trackpad motion, Shift+wheel and browser shortcuts native.
+// At the ends let the page continue scrolling instead of trapping the wheel.
+export function scrollStripWheel(strip,event){
+ if(event.defaultPrevented||event.ctrlKey||event.metaKey||event.altKey||event.shiftKey||!event.deltaY||Math.abs(event.deltaX)>=Math.abs(event.deltaY))return;
+ if(event.target?.closest?.('input,select,textarea,[contenteditable=true]'))return;
+ const max=strip.scrollWidth-strip.clientWidth;
+ if(max<=1||(event.deltaY<0?strip.scrollLeft<=0:strip.scrollLeft>=max-0.5))return;
+ const unit=event.deltaMode===1?32:event.deltaMode===2?strip.clientWidth:1;
+ event.preventDefault();
+ strip.scrollLeft=Math.max(0,Math.min(max,strip.scrollLeft+event.deltaY*unit));
+}
+
+export function revealItem(strip,item){
+ if(!item)return;
+ const bounds=strip.getBoundingClientRect(),rect=item.getBoundingClientRect();
+ if(rect.left<bounds.left)strip.scrollLeft+=rect.left-bounds.left-4;
+ else if(rect.right>bounds.right)strip.scrollLeft+=rect.right-bounds.right+4;
+}
+
+function bindDragScroll(strip){
+ let request=0,velocity=0,previous=0;
+ function stop(){
+  cancelAnimationFrame(request);request=0;previous=0;
+ }
+ function pan(time){
+  if(!strip.isConnected)return stop();
+  const before=strip.scrollLeft;
+  const elapsed=Math.min(32,Math.max(0,time-previous));
+  strip.scrollLeft+=velocity*elapsed;
+  previous=time;
+  if(before===strip.scrollLeft&&(velocity<0?before<=0:before>=strip.scrollWidth-strip.clientWidth-1))return stop();
+  request=requestAnimationFrame(pan);
+ }
+ function track(event){
+  if(!event.defaultPrevented&&!strip.querySelector('.frame-reordering')&&!event.target.closest('[data-slot]'))return stop();
+  const {left,right}=strip.getBoundingClientRect();
+  const edge=44,x=event.clientX;
+  velocity=.65*(Math.max(0,x-right+edge)-Math.max(0,left+edge-x))/edge;
+  if(!velocity)return stop();
+  if(!request){previous=performance.now();request=requestAnimationFrame(pan)}
+ }
+ // Chromium sends dragenter instead of dragover when crossing tile boundaries.
+ strip.addEventListener('dragenter',track);
+ strip.addEventListener('dragover',track);
+ strip.addEventListener('dragleave',e=>{if(!strip.contains(e.relatedTarget))stop()});
+ strip.addEventListener('drop',stop);
+ strip.addEventListener('dragend',stop);
+}
+
+function bindStrip(strip,label){
+ const controls=el('div','strip-arrows'),tabs=strip.classList.contains('animation-tab-strip');
+ controls.hidden=true;
+ strip.id=tabs?'animation-tabs-scroll':'timeline-scroll';
+ function arrow(direction){
+  const b=button('',()=>{
+   const item=strip.querySelector(tabs?'.animation-browser-tab':'.frame-cell');
+   const step=(item?.offsetWidth||100)+8;
+   const distance=Math.max(1,Math.floor(strip.clientWidth/step)-1)*step;
+   strip.scrollBy({left:direction*distance,behavior:motionReduced()?'instant':'smooth'});
+  },'strip-arrow');
+  b.dataset.direction=direction<0?'left':'right';
+  b.title=label+(direction<0?'向左滚动':'向右滚动');
+  b.setAttribute('aria-label',b.title);b.setAttribute('aria-controls',strip.id);
+  controls.append(b);
+  return b;
+ }
+ const left=arrow(-1),right=arrow(1);
+ function update(){
+  left.disabled=strip.scrollLeft<0.5;
+  right.disabled=strip.scrollLeft>=strip.scrollWidth-strip.clientWidth-0.5;
+ }
+ let width=0;
+ function measure(){
+  if(!strip.isConnected)return;
+  // The tab controls share the row, so include their space in the fit check.
+  const reserve=tabs&&!controls.hidden?controls.offsetWidth+parseFloat(getComputedStyle(strip.parentElement).columnGap):0;
+  controls.hidden=strip.scrollWidth<=strip.clientWidth+reserve+1;
+  if(width>strip.clientWidth)revealItem(strip,strip.querySelector(tabs?'.animation-browser-tab.active':'[data-frame].active'));
+  width=strip.clientWidth;
+  update();
+ }
+ strip.addEventListener('scroll',update,{passive:true});
+ strip.addEventListener('wheel',e=>scrollStripWheel(strip,e),{passive:false});
+ if(!tabs)bindDragScroll(strip);
+ const observer=new ResizeObserver(measure);
+ observer.observe(strip);
+ queueMicrotask(measure);
+ return controls;
+}
+
 export function createFrameWheelHandler({getIndex,getCount,select,now=()=>performance.now()}){
  let sum=0,lastEvent=-Infinity,lastStep=-Infinity,direction=0;
  return event=>{
-  if(event.ctrlKey||event.metaKey||event.altKey||event.shiftKey||Math.abs(event.deltaX)>Math.abs(event.deltaY)||!event.deltaY)return;
+  if(event.ctrlKey||event.metaKey||event.shiftKey||Math.abs(event.deltaX)>Math.abs(event.deltaY)||!event.deltaY)return;
   if(event.target?.closest?.('input,select,textarea,[contenteditable=true]'))return;
   const step=Math.sign(event.deltaY),index=getIndex(),count=getCount();
   if(count<2||index+step<0||index+step>=count){sum=0;return}
