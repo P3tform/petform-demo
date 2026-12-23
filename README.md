@@ -15,6 +15,10 @@ Recommended: a desktop browser. No sign-in is required.
 3. Open Playground to try interactions.
 4. Save locally or download a JSON project backup / sprite PNG.
 
+## Experimental Live2D branch
+
+This branch adds a local-only [Live2D Lab](./live2d/README.md) with real Cubism model import, motion/expression playback and a host gravity playground. The sprite editor and public Pages deployment remain unchanged. Setup requires a separately downloaded official Cubism Core.
+
 ## Optional image generation
 
 **Mochi and Local motion** work immediately without a login. Character uploads, basic background removal, playback, JSON projects and sprite downloads stay in the browser. This site does not build Windows applications.

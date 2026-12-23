@@ -1,0 +1,8 @@
+{
+  "name": "petform-live2d-lab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "node prepare.mjs", "test": "node --test test/*.test.mjs" },
+  "dependencies": { "pixi.js": "6.5.10", "pixi-live2d-display": "0.4.0" }
+}

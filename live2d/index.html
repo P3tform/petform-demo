@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' blob: data:; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'; connect-src 'self' blob: data:; img-src 'self' blob: data:; media-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Petform · Live2D Lab</title><link rel="stylesheet" href="../style.css"><link rel="stylesheet" href="./lab.css">
+</head>
+<body>
+<main class="lab">
+  <header class="lab-head"><div><span class="eyebrow">PETFORM / EXPERIMENT 04</span><h1>Live2D · 角色试验室</h1><p>用实际 Cubism 模型测试互动，不替换原有的像素动画。<br>Try a real Live2D model. The sprite project stays unchanged.</p></div><nav><a class="button button-outline" href="../index.html">返回 Petform · Back</a><a class="button button-outline" href="../studio.html">Studio</a></nav></header>
+  <div class="lab-grid">
+    <section class="lab-stage" aria-label="Live2D playground">
+      <div class="stage-top"><span>LIVE2D PLAYGROUND</span><span id="runtime-badge">LOCAL DEV</span></div>
+      <div class="canvas-wrap" id="stage"><canvas id="live2d-canvas" width="720" height="500" aria-label="Live2D model canvas"></canvas><div id="empty" class="empty"><b>等待模型 · Waiting for a model</b><small>Load the runtime and choose an exported Cubism folder.</small></div><div class="floor"></div></div>
+      <div class="stage-bottom"><span id="state">未连接 · Not started</span><span>拖动角色后松手 · Drag upward and release</span></div>
+    </section>
+    <aside class="lab-panel">
+      <section><span class="eyebrow">01 / RUNTIME</span><h2>模型 · Model</h2><p>Local-only experiment. Install Pixi and the official Cubism Core first.</p><button class="button button-dark full" id="start-runtime">启动 · Start runtime</button><a class="setup-link" href="https://www.live2d.com/en/sdk/download/web/" target="_blank" rel="noopener noreferrer">Official Cubism SDK for Web</a><label class="file-label">选择模型文件夹 · Select model folder<input id="model-folder" type="file" webkitdirectory multiple disabled></label><p class="help">需要 .model3.json、.moc3、贴图和引用文件。PSD / .cmo3 须先在 Cubism 导出。Choose a trusted exported Cubism 3/4 folder.</p></section>
+      <section><span class="eyebrow">02 / MOTIONS</span><h2>动作 · Motions</h2><label>Model motion<select id="motion-select" disabled><option>No model</option></select></label><button class="button button-outline full" id="play-motion" disabled>播放 · Play motion</button><label>Expression<select id="expression-select" disabled><option>No model</option></select></label><button class="button button-outline full" id="play-expression" disabled>表情 · Apply expression</button></section>
+      <section><span class="eyebrow">03 / PHYSICS</span><h2>重力 · Fall test</h2><label>Landing motion<select id="landing-select" disabled><option value="">None · host only</option></select></label><label>Height <input id="drop-height" type="range" min="20" max="180" step="10" value="120" disabled></label><div class="actions"><button class="button button-dark" id="drop" disabled>落下 · Drop</button><button class="button button-outline" id="reset" disabled>Reset</button></div><p class="help">Host gravity and floor contact are separate from Cubism motion. Without a landing clip, only the host squash is applied.</p></section>
+      <p id="message" class="status" role="status" aria-live="polite">Run this branch on localhost. No model is uploaded.</p>
+    </aside>
+  </div>
+  <footer class="lab-footer">实验分支 · Experimental development only. Cubism Core and sample models are not distributed. <a href="https://www.live2d.com/en/sdk/license/expandable/" target="_blank" rel="noopener noreferrer">Review expandable-application licensing before release.</a></footer>
+</main>
+<script type="module" src="./lab.mjs"></script>
+</body></html>
